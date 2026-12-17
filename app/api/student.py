@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.api.deps import require_role
 from app.models.user import User, UserRole
-from app.models.meeting import MeetingRequest, RequestStatus, MeetingPriority, MeetingTopic
+from app.models.meeting import BookedMeeting, MeetingRequest, RequestStatus, MeetingPriority, MeetingTopic
 from app.models.mapping import RoleMapping
 from app.services.priority_service import classify
 from pydantic import BaseModel
@@ -68,3 +68,32 @@ def my_requests(
     return db.query(MeetingRequest).filter(
         MeetingRequest.student_id == current_user.id
     ).order_by(MeetingRequest.created_at.desc()).all()
+
+
+@router.get("/meetings")
+def my_meetings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.STUDENT)),
+):
+    """Returns booked meetings for the current student with Meet link and TA details."""
+    meetings = (
+        db.query(BookedMeeting)
+        .filter(BookedMeeting.student_id == current_user.id)
+        .order_by(BookedMeeting.start_time.asc())
+        .all()
+    )
+    out = []
+    for m in meetings:
+        ta = db.query(User).filter(User.id == m.ta_id).first()
+        req = db.query(MeetingRequest).filter(MeetingRequest.id == m.request_id).first()
+        out.append({
+            "id": m.id,
+            "request_id": m.request_id,
+            "start_time": m.start_time,
+            "end_time": m.end_time,
+            "google_meet_link": m.google_meet_link,
+            "ta": {"id": ta.id, "name": ta.name, "email": ta.email} if ta else None,
+            "topic": req.detected_topic.value if req and req.detected_topic else None,
+            "prompt_text": req.prompt_text if req else None,
+        })
+    return out
