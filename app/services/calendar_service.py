@@ -90,7 +90,33 @@ def create_busy_block(
 
 def delete_event(refresh_token: str, event_id: str) -> None:
     service = _get_service(refresh_token)
-    service.events().delete(calendarId="primary", eventId=event_id).execute()
+    service.events().delete(
+        calendarId="primary",
+        eventId=event_id,
+        sendUpdates="all",
+    ).execute()
+
+
+def update_event_time(
+    refresh_token: str,
+    event_id: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> dict:
+    """
+    Updates the start/end time of an existing Google Calendar event and notifies attendees.
+    """
+    service = _get_service(refresh_token)
+    body = {
+        "start": {"dateTime": start_time.isoformat() + "Z", "timeZone": "UTC"},
+        "end": {"dateTime": end_time.isoformat() + "Z", "timeZone": "UTC"},
+    }
+    return service.events().patch(
+        calendarId="primary",
+        eventId=event_id,
+        body=body,
+        sendUpdates="all",
+    ).execute()
 
 
 def get_upcoming_events(refresh_token: str, days: int = 14) -> list[dict]:

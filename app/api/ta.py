@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from datetime import datetime
+from datetime import datetime, timezone
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.api.deps import require_role
@@ -11,7 +11,13 @@ from app.models.cognitive import CognitiveScore
 from app.services.slot_service import generate_suggestions, generate_soonest_suggestions, generate_prompt_suggestions
 from app.models.approval import PendingApproval, ApprovalStatus
 from app.services.cognitive_service import recompute_and_save
-from app.services.calendar_service import create_meeting_with_meet, extract_meet_link, get_busy_slots
+from app.services.calendar_service import (
+    create_meeting_with_meet,
+    delete_event,
+    extract_meet_link,
+    get_busy_slots,
+    update_event_time,
+)
 from app.core.redis_client import cache_get, cache_set, cache_delete
 from app.models.ticket import ActionTicket
 from app.models.decision import DecisionCard
@@ -36,6 +42,17 @@ class BookSoonestBody(BaseModel):
     request_id: int
     start_time: datetime
     end_time: datetime
+
+
+class RescheduleBody(BaseModel):
+    start_time: datetime
+    end_time: datetime
+
+
+def _to_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 class BookedMeetingOut(BaseModel):
@@ -285,6 +302,7 @@ def get_ta_calendar(
         student = db.query(User).filter(User.id == m.student_id).first()
         result_meetings.append({
             "id": m.id,
+            "request_id": m.request_id,
             "type": "student_meeting",
             "start_time": m.start_time,
             "end_time": m.end_time,
@@ -428,3 +446,110 @@ def decline_request(
     request.status = RequestStatus.DECLINED
     db.commit()
     return {"status": "declined"}
+
+
+@router.delete("/meetings/{meeting_id}")
+def cancel_meeting(
+    meeting_id: int,
+    reopen_request: bool = True,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.TA)),
+):
+    """Cancel a booked meeting, remove its Google Calendar event, and recompute TA cognitive load."""
+    meeting = db.query(BookedMeeting).filter(BookedMeeting.id == meeting_id).first()
+    if not meeting or meeting.ta_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    # Best-effort delete from Google Calendar
+    if meeting.google_event_id and current_user.google_refresh_token:
+        try:
+            delete_event(current_user.google_refresh_token, meeting.google_event_id)
+        except Exception:
+            pass
+
+    old_date = meeting.start_time.date()
+    request_id = meeting.request_id
+
+    req = db.query(MeetingRequest).filter(MeetingRequest.id == request_id).first()
+    if req:
+        req.status = RequestStatus.PENDING if reopen_request else RequestStatus.DECLINED
+
+    db.delete(meeting)
+    db.commit()
+
+    # Recompute TA's cognitive load for the freed day
+    recompute_and_save(db, current_user.id, old_date)
+    cache_delete(f"slot:rec:{request_id}", f"slot:soonest:{request_id}")
+
+    return {
+        "cancelled": True,
+        "meeting_id": meeting_id,
+        "request_status": req.status.value if req else None,
+    }
+
+
+@router.patch("/meetings/{meeting_id}/reschedule", response_model=BookedMeetingOut)
+def reschedule_meeting(
+    meeting_id: int,
+    body: RescheduleBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.TA)),
+):
+    """Move a booked meeting to a new time, update Google Calendar, and recompute cognitive load."""
+    new_start = _to_naive_utc(body.start_time)
+    new_end = _to_naive_utc(body.end_time)
+    if new_end <= new_start:
+        raise HTTPException(status_code=422, detail="End time must be after start time")
+
+    meeting = db.query(BookedMeeting).filter(BookedMeeting.id == meeting_id).first()
+    if not meeting or meeting.ta_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    # Check for conflicts with other booked meetings for this TA
+    conflict = (
+        db.query(BookedMeeting)
+        .filter(
+            BookedMeeting.ta_id == current_user.id,
+            BookedMeeting.id != meeting.id,
+            BookedMeeting.start_time < new_end,
+            BookedMeeting.end_time > new_start,
+        )
+        .first()
+    )
+    if conflict:
+        raise HTTPException(status_code=409, detail="That time slot conflicts with another booked meeting")
+
+    # Best-effort update on Google Calendar
+    if meeting.google_event_id and current_user.google_refresh_token:
+        try:
+            update_event_time(
+                current_user.google_refresh_token,
+                meeting.google_event_id,
+                new_start,
+                new_end,
+            )
+        except Exception:
+            pass
+
+    old_date = meeting.start_time.date()
+    new_date = new_start.date()
+
+    score_before = db.query(CognitiveScore).filter(
+        CognitiveScore.ta_id == current_user.id,
+        CognitiveScore.date == new_date,
+    ).first()
+    score_before_val = score_before.score if score_before else 0.0
+
+    meeting.start_time = new_start
+    meeting.end_time = new_end
+    db.commit()
+
+    if old_date != new_date:
+        recompute_and_save(db, current_user.id, old_date)
+    updated_score = recompute_and_save(db, current_user.id, new_date)
+    meeting.cognitive_score_impact = round(updated_score.score - score_before_val, 2)
+    db.commit()
+    db.refresh(meeting)
+
+    cache_delete(f"slot:rec:{meeting.request_id}", f"slot:soonest:{meeting.request_id}")
+    return meeting
